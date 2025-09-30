@@ -9,7 +9,13 @@ import PIL
 from accelerate import Accelerator, DistributedType
 from accelerate.state import AcceleratorState
 from tqdm import tqdm
-from transformers import LlavaOnevisionForConditionalGeneration, AutoProcessor
+from transformers import (
+    AutoProcessor, 
+    AutoConfig, 
+    AutoModel, 
+    LlavaOnevisionForConditionalGeneration, 
+    SiglipVisionModel,
+)
 
 from lmms_eval import utils
 from lmms_eval.api.instance import Instance
@@ -47,9 +53,11 @@ class LlavaOneVisionHF(lmms):
         self,
         pretrained: str = "llava-hf/llava-onevision-qwen2-7b-ov-hf",
         device: Optional[str] = "cuda",
+        device_map: Optional[str] = "cuda:0",
         dtype: Optional[Union[str, torch.dtype]] = "auto",
         batch_size: Optional[Union[int, str]] = 1,
         is_load_ckpt: int = 0,
+        ckpt_path: str = None,
         ckpt_work_dir: str = "",
         ckpt_version: int = 0,
         ckpt_seed: int = 0,
@@ -77,12 +85,39 @@ class LlavaOneVisionHF(lmms):
         else:
             self._device = device
         
-        self._model = LlavaOnevisionForConditionalGeneration.from_pretrained(
-            pretrained, 
-            device_map=self._device,
-            torch_dtype=torch.bfloat16,
-        )
+        if ckpt_model_name in ["llava_ov_0.5b", "llava_ov_7b"]:
+            print(f"Loading model for {ckpt_model_name}. Directly from Hugging Face.", flush=True)
+            self._model = LlavaOnevisionForConditionalGeneration.from_pretrained(
+                pretrained, 
+                device_map=self._device,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="flash_attention_2",
+            )
+        elif ckpt_model_name in ["llava_ov_1.5b"]:
+            print(f"Loading model for {ckpt_model_name}. Need to construct the model manually.", flush=True)
+            language_model_id = "Qwen/Qwen2-1.5B-Instruct"
+            config = AutoConfig.from_pretrained("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+            
+            text_config = AutoConfig.from_pretrained(language_model_id)
+            text_config.vocab_size = config.text_config.vocab_size
+            config.text_config = text_config
+
+            self._model = LlavaOnevisionForConditionalGeneration(config)
+
+            # compute_dtype, torch_dtype = auto_determine_dtype()
+            vision_model_id = "google/siglip-so400m-patch14-384"
+            vision_model = SiglipVisionModel.from_pretrained(vision_model_id, torch_dtype=torch.bfloat16)
+            self._model.model.vision_tower.load_state_dict(vision_model.state_dict(), strict=False) # `strict=False` to skip the last transformer layer of SiglipVisionModel
+
+            language_model_id = "Qwen/Qwen2-1.5B-Instruct"
+            self._model.model.language_model = AutoModel.from_pretrained(language_model_id, torch_dtype=torch.bfloat16)
+
+            # Expand token embedding to match the language model 
+            vocab_size = config.text_config.vocab_size
+            self._model.model.language_model.resize_token_embeddings(vocab_size)
+        
         if is_load_ckpt == 1:
+            
             if ckpt_training_stage == "multimodal_pretraining":
                 training_config_str = f"alignment_{ckpt_alignment_loss_type}-{ckpt_alignment_distance_type}-{ckpt_alignment_loss_weight}-e{ckpt_num_epochs}-lr{ckpt_lr}-bs{ckpt_effective_batch_size}-gradclip{ckpt_gradient_clipping}"
                 
@@ -92,9 +127,10 @@ class LlavaOneVisionHF(lmms):
                     training_config_str
                 )
             elif ckpt_training_stage == "single_image_instruction_tuning":
-                training_config_str = f"train_single_image-e1-lr2e-06-vision_lr2e-06-bs256-gradclip1.0" # TODO: hard-coded for now
+                training_config_str = f"train_single_image-e1-lr1e-05-vision_lr2e-06-bs256-gradclip1.0" # TODO: hard-coded for now
 
-                ckpt_training_config_str = f"alignment_{ckpt_alignment_loss_type}-{ckpt_alignment_distance_type}-{ckpt_alignment_loss_weight}-e{ckpt_num_epochs}-lr{ckpt_lr}-bs{ckpt_effective_batch_size}-gradclip{ckpt_gradient_clipping}"
+                # ckpt_training_config_str = f"ckpt_mid_stage-alignment_{ckpt_alignment_loss_type}-{ckpt_alignment_distance_type}-{ckpt_alignment_loss_weight}-e{ckpt_num_epochs}-lr{ckpt_lr}-bs{ckpt_effective_batch_size}-gradclip{ckpt_gradient_clipping}"
+                ckpt_training_config_str = f"ckpt_multimodal_pretraining-alignment_{ckpt_alignment_loss_type}-{ckpt_alignment_distance_type}-{ckpt_alignment_loss_weight}-e{ckpt_num_epochs}-lr{ckpt_lr}-bs{ckpt_effective_batch_size}-gradclip{ckpt_gradient_clipping}"
 
                 ckpt_dir = os.path.join(
                     ckpt_work_dir, "outputs", f"train_single_image_ver{ckpt_version:03d}", f"seed-{ckpt_seed}",
@@ -103,11 +139,10 @@ class LlavaOneVisionHF(lmms):
             else:
                 raise ValueError(f"Invalid ckpt_training_stage: {ckpt_training_stage}")
 
-
             ckpt_path = None
             for root, dirs, _ in os.walk(ckpt_dir):
                 for directory in dirs:
-                    if f"global_step{ckpt_num_steps}" in directory:
+                    if f"global_step{ckpt_num_steps}" == directory:
                         ckpt_path = os.path.join(root, directory, "mp_rank_00_model_states.pt")
                         break
 
@@ -119,12 +154,29 @@ class LlavaOneVisionHF(lmms):
         else:
             print("Not loading ckpt. Using off-the-shelf weights.", flush=True)
 
-        self._processor = AutoProcessor.from_pretrained(pretrained)
+        if ckpt_model_name in ["llava_ov_0.5b", "llava_ov_7b"]:
+            print(f"Loading processor for {ckpt_model_name}", flush=True)
+            self._processor = AutoProcessor.from_pretrained(pretrained)
+        elif ckpt_model_name in ["llava_ov_1.5b"]:
+            print(f"Loading processor for {ckpt_model_name}. Need to construct the processor.", flush=True)
+            from transformers import AutoTokenizer, AddedToken
+            self._processor = AutoProcessor.from_pretrained("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+            self._processor.tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen2-0.5B-Instruct")
+            new_tokens = [
+                AddedToken("<image>", rstrip=False, lstrip=False, single_word=False, normalized=False, special=True),
+                AddedToken("<video>", rstrip=False, lstrip=False, single_word=False, normalized=False, special=True),
+            ]
+            self._processor.tokenizer.add_tokens(new_tokens)
+        else:
+            raise ValueError(f"Processor for model {ckpt_model_name} is not supported.")
+
+        self._model.to(torch.bfloat16)
+
         self._image_processor = self._processor.image_processor
         self._tokenizer = self._processor.tokenizer
         self._config = self._model.config
         self.model.eval()
-        self.model.tie_weights()
+        # self.model.tie_weights()
         self.batch_size_per_gpu = int(batch_size)
         if accelerator.num_processes > 1:
             assert accelerator.distributed_type in [DistributedType.FSDP, DistributedType.MULTI_GPU, DistributedType.DEEPSPEED], "Unsupported distributed type provided. Only DDP and FSDP are supported."
@@ -147,10 +199,37 @@ class LlavaOneVisionHF(lmms):
                 eval_logger.info(f"Using {accelerator.num_processes} devices with data parallelism")
             self._rank = self.accelerator.local_process_index
             self._world_size = self.accelerator.num_processes
+        
+        elif accelerator.num_processes == 1 and device_map == "auto":
+            eval_logger.info(f"Using {accelerator.num_processes} devices with tensor parallelism")
+            self._rank = 0
+            self._world_size = 1
+        
         else:
             self.model.to(self._device)
             self._rank = 0
             self._world_size = 1
+
+        # ============================TESTING============================ #
+        conversation = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What are these?"},
+                    {"type": "image"},
+                ],
+            },
+        ]
+        from PIL import Image
+        import requests
+        processor = self._processor
+        prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+        image_file = "http://images.cocodataset.org/val2017/000000039769.jpg"
+        raw_image = Image.open(requests.get(image_file, stream=True).raw)
+        inputs = processor(images=raw_image, text=prompt, return_tensors='pt').to(0, torch.bfloat16)
+        output = self.model.generate(**inputs, max_new_tokens=200, do_sample=False)
+        print(processor.decode(output[0], skip_special_tokens=True))
+        # ============================TESTING============================ #
 
     @property
     def config(self):
@@ -251,8 +330,6 @@ class LlavaOneVisionHF(lmms):
                 continuation = doc_to_target
             else:
                 continuation = doc_to_target(self.task_dict[task][split][doc_id])
-            
-            
 
         return res
 
